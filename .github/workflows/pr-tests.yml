@@ -1,0 +1,352 @@
+# PR tests: every pull request gets a check, so PRAutoMerge can merge it once it is green.
+# PRAutoMerge never merges a PR whose head commit has no checks (2026-11-25), and without this file the repo had
+# no workflow that runs on every PR, so an ordinary PR would sit unmerged (AxonConstruction #10, 2026-12-18).
+# NEVER add a paths or paths-ignore filter, and never skip the whole job: a PR it doesn't run on can't merge itself.
+#
+# It looks at what the repo holds and tests that, so it keeps working as the project grows:
+#   *.js, *.mjs, *.cjs               node --check on each
+#   *.sh                             bash -n on each
+#   *.json                           parses
+#   package.json with a test script  npm ci (npm install without a lockfile), npm test
+#   *.sln, *.slnx or *.csproj        dotnet build, and dotnet test on each test project
+#   *.py                             compiles; with test_*.py or *_test.py files, pytest
+#   index.html at the root           links and assets resolve, one H1 per page
+# (not node_modules, vendored or minified files). If it finds nothing at all to test it FAILS: a green check that
+# tested nothing is worse than none. Tests of another kind (a database, a browser) get their own step here.
+# Fleet copy: JD2005L/PVICIRunner sweep/templates/. The runner sweep adds it to repos with no check on every PR;
+# /newproject adds its own version to new repos. Change it here freely, the sweep never touches it again.
+name: PR tests
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: What is here to test
+        id: has
+        run: |
+          # Every step below adds a line to this file for what it really checked; the last step fails when it is empty.
+          : > "$RUNNER_TEMP/pr-tests-checked"
+          count() { git ls-files -- "$@" | wc -l; }
+          sdk=''
+          if [ -f global.json ] && grep -q '"version"' global.json; then sdk=global.json; fi
+          site=no
+          if [ -f index.html ]; then
+            # A bundler's entry page (Vite and the like) isn't a finished page: its own build and tests cover it.
+            if grep -Eq '<script[^>]+src="?/?src/' index.html; then echo "index.html is a bundler entry page"; else site=yes; fi
+          fi
+          {
+            echo "dotnet=$(count '*.sln' '*.slnx' '*.csproj')"
+            echo "python=$(count '*.py')"
+            echo "sdk=$sdk"
+            echo "site=$site"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '20'
+
+      - name: Syntax check scripts and JSON
+        run: |
+          vendored() {
+            case "/$1" in
+              */node_modules/*|*/vendor/*|*/vendors/*|*/third_party/*|*/wwwroot/lib/*|*.min.js|*.min.mjs|*.min.cjs|*.min.json) return 0 ;;
+            esac
+            return 1
+          }
+          check_js() {
+            node --check "$1" 2>&1 && return 0
+            # A browser module named .js has no package.json to say it is one.
+            grep -Eq '^[[:space:]]*(import|export)\b' "$1" && node --input-type=module --check < "$1" 2>&1
+          }
+          cat > "$RUNNER_TEMP/check-json.js" <<'JS'
+          // Config files their tools read with comments and trailing commas may have them; everything else is strict.
+          const f = process.argv[2], text = require('fs').readFileSync(f, 'utf8').replace(/^\uFEFF/, '');
+          const loose = /(^|\/)(\.vscode|\.devcontainer)\/|(^|\/)((ts|js)config[^/]*|appsettings[^/]*|launchSettings|\.eslintrc)\.json$/i.test(f);
+          const strict = s => s.replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, '$1').replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, '$1');
+          try { JSON.parse(loose ? strict(text) : text); } catch (e) { console.log(e.message); process.exit(1); }
+          JS
+          check_json() { node "$RUNNER_TEMP/check-json.js" "$1"; }
+          check_sh() { bash -n "$1" 2>&1; }
+          bad=0
+          check_all() { # <kind> <pattern>...
+            local kind=$1 n=0 f err; shift
+            while IFS= read -r -d '' f; do
+              if vendored "$f" || [ ! -f "$f" ]; then continue; fi
+              n=$((n + 1))
+              if err=$("check_$kind" "$f"); then continue; fi
+              echo "::error file=$f::$f doesn't parse"
+              printf '%s\n' "$err"
+              bad=$((bad + 1))
+            done < <(git ls-files -z -- "$@")
+            echo "$n .$kind file(s) checked"
+            if [ "$n" -gt 0 ]; then echo "$n .$kind file(s)" >> "$RUNNER_TEMP/pr-tests-checked"; fi
+          }
+          check_all js '*.js' '*.mjs' '*.cjs'
+          check_all sh '*.sh'
+          check_all json '*.json'
+          [ "$bad" -eq 0 ]
+
+      - name: npm test
+        run: |
+          ran=0
+          while IFS= read -r -d '' p; do
+            case "/$p" in */node_modules/*) continue ;; esac
+            # npm init's placeholder script ("no test specified", exit 1) isn't a test.
+            t=$(node -p 'const s=(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).scripts||{}).test||""; /no test specified/.test(s)?"":s' "$p")
+            if [ -z "$t" ]; then echo "$p has no test script"; continue; fi
+            echo "== $p: $t"
+            (
+              cd "$(dirname "$p")"
+              if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+              npm test
+            ) < /dev/null
+            ran=$((ran + 1))
+            echo "npm test in $(dirname "$p")" >> "$RUNNER_TEMP/pr-tests-checked"
+          done < <(git ls-files -z 'package.json' '*/package.json')
+          echo "$ran package(s) tested"
+
+      - name: Set up .NET
+        if: steps.has.outputs.dotnet != '0'
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '10.0.x'
+          global-json-file: ${{ steps.has.outputs.sdk }}
+
+      - name: Build and test .NET
+        if: steps.has.outputs.dotnet != '0'
+        env:
+          # A bare Linux runner has no culture, and money then prints without its $ sign.
+          LC_ALL: en_US.UTF-8
+          # Lets a Windows desktop project (WPF, Windows Forms) build on Linux.
+          EnableWindowsTargeting: 'true'
+        run: |
+          mapfile -d '' -t build < <(git ls-files -z '*.sln' '*.slnx')
+          mapfile -d '' -t projects < <(git ls-files -z '*.csproj')
+          if [ ${#build[@]} -eq 0 ]; then build=("${projects[@]}"); fi
+          # Release, as the deploy publishes: some packages only fail a Release build.
+          for b in "${build[@]}"; do echo "== build $b"; dotnet build "$b" -c Release --nologo -v:minimal; done
+          tested=0
+          for p in "${projects[@]}"; do
+            if grep -Eq 'Microsoft\.NET\.Test\.Sdk|MSTest\.Sdk|<IsTestProject>[[:space:]]*true' "$p" || [[ $p =~ Tests?\.csproj$ ]]; then
+              echo "== test $p"
+              dotnet test "$p" -c Release --nologo --logger "console;verbosity=minimal"
+              tested=$((tested + 1))
+            fi
+          done
+          echo "${#build[@]} .NET build(s), $tested test project(s)" | tee -a "$RUNNER_TEMP/pr-tests-checked"
+
+      - name: Set up Python
+        if: steps.has.outputs.python != '0'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Compile and test Python
+        if: steps.has.outputs.python != '0'
+        run: |
+          cat > "$RUNNER_TEMP/pr-tests-python.py" <<'PY'
+          import os, re, subprocess, sys, tomllib
+          temp = os.environ['RUNNER_TEMP']
+          SKIP = re.compile(r'(^|/)(node_modules|vendors?|third_party|site-packages|\.?venv)/')
+          DEPS = ('requirements-dev.txt', 'requirements.txt', 'pyproject.toml')
+
+
+          def say(text):
+              print(text, flush=True)
+
+
+          def run(*cmd, **kw):
+              say('$ ' + ' '.join(cmd))
+              return subprocess.run(cmd, **kw).returncode
+
+
+          def must(*cmd):
+              if run(*cmd):
+                  sys.exit('::error::failed: ' + ' '.join(cmd))
+
+
+          def checked(text):
+              with open(os.path.join(temp, 'pr-tests-checked'), 'a', encoding='utf-8') as f:
+                  f.write(text + '\n')
+
+
+          def pip_args(d):
+              """What to install for folder d: its requirements files, and its pyproject's package and test extras."""
+              args = []
+              for n in DEPS[:2]:
+                  if os.path.isfile(os.path.join(d, n)):
+                      args += ['-r', os.path.join(d, n)]
+              if os.path.isfile(os.path.join(d, DEPS[2])):
+                  with open(os.path.join(d, DEPS[2]), 'rb') as f:
+                      conf = tomllib.load(f)
+                  wanted = ('dev', 'test', 'tests', 'testing')
+                  project = conf.get('project', {})
+                  extras = {k: v for k, v in project.get('optional-dependencies', {}).items() if k in wanted}
+                  if 'build-system' in conf:
+                      args += ['-e', os.path.join('.', d) + (f'[{",".join(extras)}]' if extras else '')]
+                  elif not args:  # not a package: just what it needs
+                      args += project.get('dependencies', []) + [x for v in extras.values() for x in v]
+                  args += [x for k, v in conf.get('dependency-groups', {}).items() if k in wanted for x in v if isinstance(x, str)]
+              return args
+
+
+          files = subprocess.run(['git', 'ls-files', '-z', '--', '*.py'], capture_output=True, text=True, check=True).stdout.split('\0')
+          files = [f for f in files if f and os.path.isfile(f) and not SKIP.search(f)]
+          if not files:
+              say('no Python of our own')
+              sys.exit()
+          names = os.path.join(temp, 'pr-tests-python.txt')
+          with open(names, 'w', encoding='utf-8') as f:
+              f.write('\n'.join(files) + '\n')
+          must(sys.executable, '-m', 'compileall', '-q', '-i', names)
+          say(f'{len(files)} .py file(s) compile')
+          checked(f'{len(files)} .py file(s)')
+
+          # One pytest run per project folder: the nearest folder above the tests that says what it needs, else the root.
+          projects = {}
+          for f in files:
+              if not re.fullmatch(r'test_.*\.py|.*_test\.py', os.path.basename(f)):
+                  continue
+              folders, d = [''], os.path.dirname(f)
+              while d:
+                  folders.insert(1, d)
+                  d = os.path.dirname(d)
+              holders = [d for d in folders if any(os.path.isfile(os.path.join(d, n)) for n in DEPS)]
+              home = next((d for d in reversed(holders) if os.path.basename(d) not in ('test', 'tests')), '')
+              projects.setdefault(home, set()).update(holders)
+          failed = []
+          for i, home in enumerate(sorted(projects)):
+              say(f'== pytest in {home or "."}')
+              env = os.path.join(temp, f'pr-tests-venv{i}')
+              python = os.path.join(env, 'bin', 'python')
+              must(sys.executable, '-m', 'venv', env)
+              must(python, '-m', 'pip', 'install', '-q', '--disable-pip-version-check', 'pytest', *[x for d in sorted(projects[home]) for x in pip_args(d)])
+              nested = [os.path.relpath(p, home or '.') for p in projects if p != home and (not home or p.startswith(home + '/'))]
+              code = run(python, '-m', 'pytest', '-q', *[f'--ignore={p}' for p in nested], cwd=home or '.')
+              if code == 5:  # files named like tests that hold none; the syntax check above still counts
+                  say(f'::warning::pytest found no tests in {home or "."}, so its Python was only checked for syntax')
+              elif code:
+                  failed.append(home or '.')
+              else:
+                  checked(f'pytest in {home or "."}')
+          if failed:
+              sys.exit('::error::pytest failed in ' + ', '.join(failed))
+          PY
+          python "$RUNNER_TEMP/pr-tests-python.py" < /dev/null
+
+      - name: Site check (links, assets, one H1 per page)
+        if: steps.has.outputs.site == 'yes'
+        run: |
+          # The same check as claude-config's newproject templates/check-site.js, inlined so the repo needs no helper file.
+          cat > "$RUNNER_TEMP/check-site.js" <<'JS'
+          // Every internal link and asset in the published pages must be a file in the repo (names are case-sensitive, as on
+          // the web server), and every page has exactly one <h1>. Published pages: top-level *.html, and every *.html in a
+          // top-level folder that has an index.html.
+          const fs = require('fs'), cp = require('child_process'), path = require('path');
+          const list = cp.execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8', maxBuffer: 1 << 28 });
+          const files = new Set(list.split('\0').filter(f => f && fs.existsSync(f)));
+          const read = f => fs.readFileSync(f, 'utf8');
+          const isPage = f => {
+            if (!/\.html?$/i.test(f)) return false;
+            const top = f.includes('/') ? f.split('/')[0] : '';
+            return !top || (top !== 'node_modules' && files.has(top + '/index.html'));
+          };
+          // Search Console's google*.html and other fragments aren't pages.
+          const pages = [...files].filter(isPage).filter(f => /<html[\s>]/i.test(read(f)));
+
+          // A site hosted only at websites.provisioni.ca/<slug>/ lives under /<slug>/; anywhere else it's at the root.
+          let base = '/';
+          const websites = '.github/workflows/deploy-websites.yml';
+          if (files.has(websites) && !files.has('.github/workflows/deploy-smarterasp.yml')) {
+            const m = read(websites).match(/websites\.provisioni\.ca\/([A-Za-z0-9_-]+)\//);
+            if (m) base = '/' + m[1] + '/';
+          }
+          const issues = [], checked = new Set(), css = new Set(), HOST = 'http://site.invalid';
+
+          // The repo file a URL answers with; null when there is none.
+          function resolve(url) {
+            let p;
+            try { p = decodeURIComponent(url.pathname); } catch (e) { return null; }
+            if (p + '/' === base) p = base;
+            if (!p.startsWith(base)) return null;
+            p = p.slice(base.length);
+            if (files.has(p)) return p;
+            const index = (p && !p.endsWith('/') ? p + '/' : p) + 'index.html';
+            return files.has(index) ? index : null;
+          }
+          function check(from, ref, against) {
+            ref = ref.trim().replace(/&amp;/g, '&');
+            // Other sites, mailto:, tel:, data: and so on; same-page anchors; templates a script fills in.
+            if (!ref || ref.startsWith('#') || ref.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(ref) || /[{}]/.test(ref)) return;
+            let url;
+            try { url = new URL(ref, against); } catch (e) { issues.push(`${from}: can't read the link "${ref}"`); return; }
+            if (url.origin !== HOST) return;
+            checked.add(url.pathname);
+            const hit = resolve(url);
+            if (!hit) issues.push(`${from}: "${ref}" doesn't exist`);
+            else if (/\.css$/i.test(hit)) css.add(hit);
+          }
+          const address = f => HOST + base + f.split('/').map(encodeURIComponent).join('/');
+          const unquote = s => s.replace(/^(["'])([\s\S]*)\1$/, '$2');
+
+          for (const page of pages) {
+            // Comments go, and script and style bodies go (their tags stay), so only real markup is read.
+            const html = read(page).replace(/<!--[\s\S]*?-->|(<(script|style)\b[^>]*>)[\s\S]*?<\/\2\s*>/gi, (m, tag) => tag || '');
+            const tags = [...html.matchAll(/<([a-z][a-z0-9-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>/gi)].map(([, name, rest]) => {
+              const attrs = {};
+              for (const [, key, value = ''] of rest.matchAll(/([^\s=\/"']+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"']+))?/g)) attrs[key.toLowerCase()] = unquote(value);
+              return { name: name.toLowerCase(), attrs };
+            });
+            let against = address(page);
+            const baseTag = tags.find(t => t.name === 'base' && t.attrs.href);
+            if (baseTag) against = new URL(baseTag.attrs.href, against).href;
+            for (const { name, attrs } of tags) {
+              if (name === 'base') continue;
+              for (const key of ['href', 'src', 'poster']) if (attrs[key]) check(page, attrs[key], against);
+              if (attrs.srcset && !/data:/i.test(attrs.srcset)) {
+                for (const part of attrs.srcset.split(/,\s+|(?<=\s[\d.]+[wx]),/)) check(page, part.trim().split(/\s+/)[0], against);
+              }
+            }
+            const h1 = tags.filter(t => t.name === 'h1').length;
+            const redirect = tags.some(t => t.name === 'meta' && /^refresh$/i.test(t.attrs['http-equiv'] || ''));
+            if (h1 !== 1 && !redirect) issues.push(`${page}: ${h1} <h1> headings, needs exactly one`);
+          }
+          // Fonts and images the site's own stylesheets load.
+          for (const sheet of css) {
+            for (const [, ref] of read(sheet).replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/url\(\s*("[^"]*"|'[^']*'|[^"')]*)\s*\)/gi)) check(sheet, unquote(ref), address(sheet));
+          }
+          console.log(`${pages.length} page(s), ${checked.size} internal link(s) and asset(s) checked, site root ${base}`);
+          if (pages.length) fs.appendFileSync(path.join(process.env.RUNNER_TEMP, 'pr-tests-checked'), `${pages.length} page(s)\n`);
+          for (const i of issues) console.log('::error::' + i);
+          process.exitCode = issues.length ? 1 : 0;
+          JS
+          node "$RUNNER_TEMP/check-site.js"
+
+      - name: Something was tested
+        run: |
+          if [ ! -s "$RUNNER_TEMP/pr-tests-checked" ]; then
+            echo "::error::PR tests found nothing to test in this repo. Add a real check to .github/workflows/pr-tests.yml, or list the repo in no_ci_repos in JD2005L/PRAutoMerge's config.json."
+            exit 1
+          fi
+          echo "Checked:"; cat "$RUNNER_TEMP/pr-tests-checked"
